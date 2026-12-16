@@ -1,6 +1,7 @@
 #import "Store.h"
 #import <Carbon/Carbon.h>
 #import "Shelf.h"
+#import "Language.h"
 #define D NSUserDefaults.standardUserDefaults
 #define Rect NSMakeRect
 @interface Flipped:NSView @end
@@ -19,10 +20,41 @@ static NSButton *btn(NSView *p,NSString *s,NSRect r,id target,SEL action){
     v.bezelStyle=NSBezelStyleRounded;v.frame=r;[p addSubview:v];return v;
 }
 static NSImageView *picture(NSView *p,NSImage *image,NSRect r){
-    NSImageView *v=[NSImageView imageViewWithImage:image];v.frame=r;v.imageScaling=NSImageScaleProportionallyUpOrDown;[p addSubview:v];return v;
+    NSImageView *v=[[NSImageView alloc]initWithFrame:r];v.image=image;v.imageScaling=NSImageScaleProportionallyUpOrDown;[p addSubview:v];return v;
 }
+// A reusable, appearance-aware cell. No layer retains a resolved light-mode color.
+@interface AppCell : NSTableCellView
+@property(nonatomic,strong) NSTextField *detail;
+@property(nonatomic,strong) NSSwitch *toggle;
+@end
+@implementation AppCell
+-(instancetype)initWithFrame:(NSRect)frame{
+    if(!(self=[super initWithFrame:frame]))return nil;
+    self.identifier=@"app";
+    self.imageView=picture(self,nil,Rect(12,8,30,30));
+    self.textField=label(self,@"",52,12,188,14,YES);
+    self.textField.autoresizingMask=NSViewWidthSizable;
+    _detail=label(self,@"",238,13,87,12,NO);
+    _detail.alignment=NSTextAlignmentRight;_detail.autoresizingMask=NSViewMinXMargin;
+    _toggle=[[NSSwitch alloc]initWithFrame:Rect(336,9,43,28)];
+    _toggle.autoresizingMask=NSViewMinXMargin;
+    [self addSubview:_toggle];
+    return self;
+}
+-(void)viewDidChangeEffectiveAppearance{
+    [super viewDidChangeEffectiveAppearance];[self setNeedsDisplay:YES];
+}
+-(void)drawRect:(NSRect)dirty{
+    [NSColor.controlBackgroundColor setFill];NSRectFill(dirty);
+    [NSColor.separatorColor setFill];NSRectFillUsingOperation(Rect(12,46,self.bounds.size.width-24,0.5),NSCompositingOperationSourceOver);
+    if(_toggle.state==NSControlStateValueOn){
+        [NSColor.systemIndigoColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:Rect(0,9,3,28) xRadius:1.5 yRadius:1.5]fill];
+    }
+}
+@end
 static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
-@interface Foldlet:NSObject<NSApplicationDelegate,NSWindowDelegate,NSSearchFieldDelegate>{
+@interface Foldlet:NSObject<NSApplicationDelegate,NSWindowDelegate,NSSearchFieldDelegate,NSTableViewDataSource,NSTableViewDelegate>{
     NSWindow *window;
     ShelfWindow *shelf;
     NSPanel *notice;
@@ -31,7 +63,13 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     NSTimer *rotation;
     NSMutableDictionary<NSString*,NSTimer*> *temporary;
     NSStatusItem *item;
-    Flipped *base,*rows;
+    Flipped *base;
+    NSTableView *rows;
+    NSTextField *empty;
+    NSString *query;
+    NSPoint savedOffset;
+    NSArray<NSString*> *ordered,*matches;
+    NSMutableDictionary<NSString*,NSRunningApplication*> *running;
     NSSearchField *search;
     NSTextField *summary,*hint;
     NSButton *peek;
@@ -47,6 +85,9 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
 @end
 @implementation Foldlet
 -(void)applicationDidFinishLaunching:(NSNotification*)note {
+    loadLanguage();
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(localeChanged:)
+        name:NSCurrentLocaleDidChangeNotification object:nil];
     temporary=[NSMutableDictionary dictionary];
     selected=[NSMutableSet setWithArray:[D stringArrayForKey:@"Folded"]?:@[]];
     restoring=[D boolForKey:@"Reapply"] && selected.count>0;
@@ -58,10 +99,6 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     EventTypeSpec type={kEventClassKeyboard,kEventHotKeyPressed};
     InstallApplicationEventHandler(onKey,1,&type,(__bridge void*)self,NULL);
     hotKeyOK=RegisterEventHotKey(kVK_ANSI_M,controlKey|optionKey,(EventHotKeyID){'Fldt',1},GetApplicationEventTarget(),0,&shortcut)==noErr;
-    window=[[NSWindow alloc]initWithContentRect:Rect(0,0,428,546) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
-    window.title=@"Foldlet"; window.titlebarAppearsTransparent=YES;window.titleVisibility=NSWindowTitleHidden;
-    window.releasedWhenClosed=NO;window.delegate=self;window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace;
-    [window center];[window setFrameAutosaveName:@"FoldletPanel"];
     NSData *bookmark=[D dataForKey:@"MenuFile"];
     if(bookmark){
         BOOL stale=NO;
@@ -72,8 +109,11 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
             if(stale)[self rememberURL];
         }
     }
-    [self build];
-    if(!ready || !selected.count)[self show:nil];
+    [self readStore];
+    if(!ready || !selected.count || expanded){
+        [self show:nil];
+        if(expanded)hint.stringValue=Text(@"Couldn’t hide icons. Check Menu Bar settings.",@"图标未能重新收起。请检查系统菜单栏设置。");
+    }
     else if([NSProcessInfo.processInfo.arguments containsObject:@"--shelf"]){
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[self openShelf:nil];});
     }
@@ -87,8 +127,8 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
 -(void)arrow:(BOOL)down{
     [rotation invalidate];rotation=nil;
     CGFloat goal=down?90:0;
-    item.button.toolTip=down?@"收起图标栏 · 右键设置":@"展开图标栏 · 右键设置";
-    [item.button setAccessibilityLabel:down?@"Foldlet 收起图标栏":@"Foldlet 展开图标栏"];
+    item.button.toolTip=down?Text(@"Close drawer · Right-click for settings",@"收起图标栏 · 右键设置"):Text(@"Open drawer · Right-click for settings",@"展开图标栏 · 右键设置");
+    [item.button setAccessibilityLabel:down?Text(@"Foldlet Close Drawer",@"Foldlet 收起图标栏"):Text(@"Foldlet Open Drawer",@"Foldlet 展开图标栏")];
     if(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || angle==goal){
         angle=goal;item.button.image=arrowImage(goal);return;
     }
@@ -103,7 +143,7 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
 -(void)dismiss{
     if(globalClick){[NSEvent removeMonitor:globalClick];globalClick=nil;}
     if(localClick){[NSEvent removeMonitor:localClick];localClick=nil;}
-    [shelf orderOut:nil];shelf=nil;
+    [shelf close];shelf=nil;
     [self arrow:NO];
 }
 -(void)clicked:(id)sender{
@@ -114,8 +154,7 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
 }
 -(void)openShelf:(id)sender{
     if(shelf.visible){[self dismiss];return;}
-    if(!ready){[self show:nil];return;}
-    [self refresh:nil];if(!ready){[self show:nil];return;}
+    [self readStore];if(!ready){[self show:nil];return;}
     NSPoint mouse=NSEvent.mouseLocation;
     NSScreen *s=displayAt(mouse);
     CGFloat top=NSMaxY(s.frame)-MAX(s.safeAreaInsets.top,NSStatusBar.systemStatusBar.thickness);
@@ -125,13 +164,19 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
         if(NSPointInRect(NSMakePoint(NSMidX(b),NSMidY(b)),s.frame) && NSMaxY(b)>=top && b.size.width<100)x=NSMidX(b);
         else x=NSMaxX(s.frame)-MIN(325,s.frame.size.width/4);
     }
-    if(window.visible)[window orderOut:nil];
-    NSMutableArray *apps=[NSMutableArray array];
-    for(NSString *key in selected) if(names[key] && flags[key] && runningApp(key))[apps addObject:key];
-    [apps sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b){return [self->names[a] localizedStandardCompare:self->names[b]];}];
+    if(window.visible && !window.miniaturized)[window close];
+    NSMutableDictionary<NSString*,NSRunningApplication*> *active=[NSMutableDictionary dictionary];
+    for(NSString *key in selected){
+        NSRunningApplication *app=flags[key]?runningApp(key):nil;
+        if(app)active[key]=app;
+    }
+    NSArray *apps=[active.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a,NSString *b){
+        return [(active[a].localizedName?:a) localizedStandardCompare:active[b].localizedName?:b];
+    }];
+    BOOL trusted=AXIsProcessTrusted();
     NSRect f=shelfFrame(s.frame,x,top,apps.count);
     shelf=[[ShelfWindow alloc]initWithContentRect:f styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
-    shelf.title=@"Foldlet 图标栏";shelf.releasedWhenClosed=NO;shelf.opaque=NO;shelf.hasShadow=YES;
+    shelf.title=Text(@"Foldlet Drawer",@"Foldlet 图标栏");shelf.releasedWhenClosed=NO;shelf.opaque=NO;shelf.hasShadow=YES;
     shelf.backgroundColor=NSColor.clearColor;shelf.level=NSPopUpMenuWindowLevel;
     shelf.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorTransient;
     shelf.hidesOnDeactivate=NO;shelf.becomesKeyOnlyIfNeeded=NO;
@@ -145,22 +190,24 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     for(NSString *key in apps){
         Tile *tile=[[Tile alloc]initWithFrame:Rect(6+(i%columns)*40,f.size.height-46-(i/columns)*40,40,40)];
         tile.title=@"";tile.bordered=NO;tile.imagePosition=NSImageOnly;tile.identifier=key;
-        tile.image=runningApp(key).icon?:[NSWorkspace.sharedWorkspace iconForFile:locations[key].path];
+        NSRunningApplication *app=active[key];
+        NSString *title=app.localizedName?:key;
+        tile.image=app.icon?:[NSImage imageWithSystemSymbolName:@"app" accessibilityDescription:nil];
         tile.target=self;tile.action=@selector(useTile:);
-        [tile setAccessibilityLabel:names[key]];
-        tile.toolTip=[NSString stringWithFormat:@"%@ · %@  /  右键更多",names[key],AXIsProcessTrusted()?@"显示菜单":(runningApp(key).activationPolicy==NSApplicationActivationPolicyRegular?@"打开 App":@"临时显示原图标")];
+        [tile setAccessibilityLabel:title];
+        tile.toolTip=[NSString stringWithFormat:Text(@"%@ · %@  /  Right-click for more",@"%@ · %@  /  右键更多"),title,trusted?Text(@"Show menu",@"显示菜单"):(app.activationPolicy==NSApplicationActivationPolicyRegular?Text(@"Open App",@"打开 App"):Text(@"Reveal icon",@"临时显示原图标"))];
         NSMenu *m=[NSMenu new];m.autoenablesItems=NO;
-        for(NSArray *pair in @[@[@"打开 App",@"launch:"],@[@"临时显示原图标（15 秒）",@"reveal:"],@[@"移回菜单栏",@"pin:"]]){
+        for(NSArray *pair in @[@[Text(@"Open App",@"打开 App"),@"launch:"],@[Text(@"Show Icon for 15 Seconds",@"临时显示原图标（15 秒）"),@"reveal:"],@[Text(@"Move Back to Menu Bar",@"移回菜单栏"),@"pin:"]]){
             NSMenuItem *mi=[m addItemWithTitle:pair[0] action:NSSelectorFromString(pair[1]) keyEquivalent:@""];
             mi.target=self;mi.representedObject=key;
         }
         tile.menu=m;[glass addSubview:tile];i++;
     }
-    if(!apps.count)label(glass,@"暂无运行中的收起项",14,15,152,13,NO);
+    if(!apps.count)label(glass,Text(@"No hidden apps running",@"暂无运行中的收起项"),11,15,154,12,NO);
     NSBox *line=[[NSBox alloc]initWithFrame:Rect(f.size.width-49,13,1,26)];line.boxType=NSBoxSeparator;[glass addSubview:line];
     Tile *settings=[[Tile alloc]initWithFrame:Rect(f.size.width-44,6,38,40)];settings.tag=1;settings.bordered=NO;settings.title=@"";
-    settings.imagePosition=NSImageOnly;settings.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:@"设置"];
-    settings.toolTip=@"选择收起的 App";[settings setAccessibilityLabel:@"Foldlet 设置"];
+    settings.imagePosition=NSImageOnly;settings.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:Text(@"Settings",@"设置")];
+    settings.toolTip=Text(@"Choose apps to hide",@"选择收起的 App");[settings setAccessibilityLabel:Text(@"Foldlet Settings",@"Foldlet 设置")];
     settings.target=self;settings.action=@selector(show:);[glass addSubview:settings];
     [self arrow:YES];[shelf setFrame:f display:YES];[shelf makeKeyAndOrderFront:nil];
     if(!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion){
@@ -209,7 +256,7 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
 }
 -(void)launch:(NSMenuItem*)m{[self dismiss];[self launchKey:m.representedObject];}
 -(void)launchKey:(NSString*)key{
-    NSURL *path=locations[key];if(!path)return;
+    NSURL *path=runningApp(key).bundleURL?:[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:key];if(!path)return;
     [NSWorkspace.sharedWorkspace openApplicationAtURL:path configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:^(NSRunningApplication *app,NSError *err){
         if(err)dispatch_async(dispatch_get_main_queue(),^{NSBeep();});
     }];
@@ -225,7 +272,7 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     if(![selected containsObject:key] || !ready)return;
     if(!applyChanges(url,@{key:@YES})){[self show:nil];[self failed];return;}
     [temporary[key] invalidate];
-    [self notify:[NSString stringWithFormat:@"%@ 已临时显示在顶部，15 秒后收起",names[key]]];
+    [self notify:[NSString stringWithFormat:Text(@"%@ is visible for 15 seconds",@"%@ 已临时显示在顶部，15 秒后收起"),runningApp(key).localizedName?:key]];
     temporary[key]=[NSTimer scheduledTimerWithTimeInterval:15 repeats:NO block:^(NSTimer *timer){
         [self->temporary removeObjectForKey:key];
         if([self->selected containsObject:key] && !self->expanded){
@@ -245,22 +292,46 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     v.material=NSVisualEffectMaterialPopover;v.state=NSVisualEffectStateActive;v.wantsLayer=YES;v.layer.cornerRadius=12;v.layer.masksToBounds=YES;
     notice.contentView=v;label(v,text,8,9,349,13,YES).alignment=NSTextAlignmentCenter;
     [notice orderFrontRegardless];NSPanel *panel=notice;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[panel orderOut:nil];});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[panel orderOut:nil];if(self->notice==panel)self->notice=nil;});
 }
 -(void)access:(id)sender{
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
 -(BOOL)applicationShouldHandleReopen:(NSApplication*)app hasVisibleWindows:(BOOL)flag{[self show:nil];return NO;}
 -(void)show:(id)sender{
-    [self dismiss];
-    [NSApp activateIgnoringOtherApps:YES];[window makeKeyAndOrderFront:nil];
-    if(ready)[self refresh:nil];
+    if(shelf)[self dismiss];
+    if(!window){
+        NSWindowStyleMask style=NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable;
+        window=[[NSWindow alloc]initWithContentRect:Rect(0,0,428,546) styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        window.title=@"Foldlet";window.titlebarAppearsTransparent=YES;window.titleVisibility=NSWindowTitleHidden;
+        window.releasedWhenClosed=NO;window.delegate=self;
+        window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace|NSWindowCollectionBehaviorFullScreenNone;
+        [window center];[window setFrameAutosaveName:@"FoldletPanel"];
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    if(window.miniaturized)[window deminiaturize:nil];
+    else [self refresh:nil];
+    [window makeKeyAndOrderFront:nil];
+}
+-(void)windowDidDeminiaturize:(NSNotification*)notification{
+    if(notification.object==window)[self refresh:nil];
+}
+-(void)clearViews{
+    rows.delegate=nil;rows.dataSource=nil;search.delegate=nil;
+    rows=nil;scroll=nil;base=nil;search=nil;summary=nil;hint=nil;peek=nil;empty=nil;
+    names=nil;locations=nil;running=nil;ordered=nil;matches=nil;
+}
+-(void)windowWillClose:(NSNotification*)notification{
+    if(notification.object!=window)return;
+    if(search){query=search.stringValue;savedOffset=scroll.contentView.bounds.origin;}
+    [self clearViews];
+    window.delegate=nil;window.contentView=nil;window=nil;
 }
 -(void)choose:(id)sender{
     NSOpenPanel *panel=NSOpenPanel.openPanel;
     panel.directoryURL=settingsURL().URLByDeletingLastPathComponent;
-    panel.title=@"选择菜单栏设置";panel.prompt=@"选择";
-    panel.message=@"只选择 group.com.apple.controlcenter.plist，用于读取和切换菜单栏图标。";
+    panel.title=Text(@"Choose Menu Bar Settings",@"选择菜单栏设置");panel.prompt=Text(@"Choose",@"选择");
+    panel.message=Text(@"Choose group.com.apple.controlcenter.plist to manage menu bar icons.",@"只选择 group.com.apple.controlcenter.plist，用于读取和切换菜单栏图标。");
     panel.allowsMultipleSelection=NO;panel.canChooseDirectories=NO;panel.canChooseFiles=YES;
     panel.showsHiddenFiles=YES;
     panel.nameFieldStringValue=filename;
@@ -268,118 +339,162 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
         if(result!=NSModalResponseOK)return;
         NSURL *chosen=panel.URL;
         if(![chosen.path isEqual:settingsURL().path]){
-            self->hint.stringValue=@"文件不匹配。请选择指定的控制中心设置文件。";return;
+            self->hint.stringValue=Text(@"Choose the Control Center file shown above.",@"文件不匹配。请选择指定的控制中心设置文件。");return;
         }
         [self->url stopAccessingSecurityScopedResource];
         self->url=chosen;[chosen startAccessingSecurityScopedResource];
-        [self rememberURL];[self build];
+        [self rememberURL];[self refresh:nil];
     }];
 }
 -(void)settings:(id)sender{
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.ControlCenter-Settings.extension"]];
 }
+-(void)applyLanguage{
+    loadLanguage();
+    if(shelf)[self dismiss];
+    else [self arrow:NO];
+    if(!window)return;
+    if(search){query=search.stringValue;savedOffset=scroll.contentView.bounds.origin;}
+    [self clearViews];
+    if(!window.miniaturized)[self refresh:nil];
+}
+-(void)localeChanged:(NSNotification*)notification{
+    if(languageChoice()==0 && chinese!=prefersChinese(NSLocale.preferredLanguages.firstObject))
+        [self applyLanguage];
+}
+-(void)chooseLanguage:(NSPopUpButton*)sender{
+    NSInteger choice=sender.indexOfSelectedItem;
+    if(choice<0 || choice>2)return;
+    if(choice==0)[D removeObjectForKey:LanguageKey];
+    else [D setObject:choice==1?@"en":@"zh-Hans" forKey:LanguageKey];
+    [self applyLanguage];
+}
 -(void)build{
+    [self clearViews];
     base=[[Flipped alloc]initWithFrame:Rect(0,0,428,546)];window.contentView=base;
-    NSData *data=url?loadData(url):nil;
-    MenuStore *store=[[MenuStore alloc]initWithData:data];
-    ready=store!=nil;
     picture(base,NSApp.applicationIconImage,Rect(16,4,54,54));
-    label(base,@"Foldlet",77,6,210,21,YES);
-    summary=label(base,@"菜单栏图标管理",78,34,244,12,NO);
-    btn(base,@"退出",Rect(349,12,65,32),NSApp,@selector(terminate:));
+    label(base,@"Foldlet",77,6,123,21,YES);
+    NSString *language=Text(@"Language",@"语言");
+    NSImageView *globe=picture(base,[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:language],Rect(206,19,17,17));
+    globe.contentTintColor=NSColor.secondaryLabelColor;
+    NSPopUpButton *picker=[[NSPopUpButton alloc]initWithFrame:Rect(226,12,120,32) pullsDown:NO];
+    picker.identifier=@"language";picker.toolTip=language;[picker setAccessibilityLabel:language];
+    [picker addItemsWithTitles:@[Text(@"System",@"跟随系统"),@"English",@"简体中文"]];
+    [picker selectItemAtIndex:languageChoice()];
+    picker.target=self;picker.action=@selector(chooseLanguage:);[base addSubview:picker];
+    summary=label(base,Text(@"Menu bar manager",@"菜单栏图标管理"),78,34,143,12,NO);
+    btn(base,Text(@"Quit",@"退出"),Rect(349,12,65,32),NSApp,@selector(terminate:));
     hint=label(base,@"",20,474,389,12,NO);
-    btn(base,@"系统菜单栏设置",Rect(13,501,142,32),self,@selector(settings:));
-    label(base,hotKeyOK?@"⌃ ⌥ M   显示图标栏":@"双击 App 打开设置",252,508,158,12,NO).alignment=NSTextAlignmentRight;
+    btn(base,Text(@"Menu Bar Settings",@"系统菜单栏设置"),Rect(11,501,150,32),self,@selector(settings:));
+    label(base,hotKeyOK?Text(@"⌃ ⌥ M   Toggle drawer",@"⌃ ⌥ M   显示图标栏"):Text(@"Reopen for settings",@"双击 App 打开设置"),272,508,138,12,NO).alignment=NSTextAlignmentRight;
     if(!ready){
-        NSImageView *v=picture(base,[NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:@"菜单栏"]?:[NSImage imageWithSystemSymbolName:@"macbook" accessibilityDescription:@"Mac"],Rect(175,103,78,65));
+        NSImageView *v=picture(base,[NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:Text(@"Menu bar",@"菜单栏")]?:[NSImage imageWithSystemSymbolName:@"macbook" accessibilityDescription:@"Mac"],Rect(175,103,78,65));
         v.contentTintColor=NSColor.systemIndigoColor;
-        label(base,@"给刘海旁边留点空间",0,186,428,21,YES).alignment=NSTextAlignmentCenter;
-        label(base,@"点菜单栏的单箭头展开图标栏，右键打开设置。",0,222,428,14,NO).alignment=NSTextAlignmentCenter;
-        label(base,@"首次使用，请在弹窗中选择这个设置文件",0,281,428,13,NO).alignment=NSTextAlignmentCenter;
+        label(base,Text(@"Make room in your menu bar",@"给刘海旁边留点空间"),0,186,428,21,YES).alignment=NSTextAlignmentCenter;
+        label(base,Text(@"Click the arrow for apps. Right-click it for settings.",@"点菜单栏的单箭头展开图标栏，右键打开设置。"),0,222,428,14,NO).alignment=NSTextAlignmentCenter;
+        label(base,Text(@"To get started, select this file in the next window.",@"首次使用，请在弹窗中选择这个设置文件"),0,281,428,13,NO).alignment=NSTextAlignmentCenter;
         NSTextField *file=label(base,filename,0,307,428,13,YES);file.alignment=NSTextAlignmentCenter;file.selectable=YES;
-        NSButton *pick=btn(base,@"选择菜单栏设置文件…",Rect(108,350,212,39),self,@selector(choose:));
+        NSButton *pick=btn(base,Text(@"Choose Settings File…",@"选择菜单栏设置文件…"),Rect(108,350,212,39),self,@selector(choose:));
         pick.keyEquivalent=@"\r";pick.controlSize=NSControlSizeLarge;
-        label(base,@"文件夹不对？在弹窗中按 ⇧⌘G，粘贴下方路径。",0,410,428,12,NO).alignment=NSTextAlignmentCenter;
+        label(base,Text(@"Can’t find it? Press ⇧⌘G and paste the path below.",@"文件夹不对？在弹窗中按 ⇧⌘G，粘贴下方路径。"),0,410,428,12,NO).alignment=NSTextAlignmentCenter;
         NSTextField *path=label(base,[settingsURL().path stringByAbbreviatingWithTildeInPath],22,434,384,11,NO);
         path.selectable=YES;path.lineBreakMode=NSLineBreakByTruncatingMiddle;path.toolTip=path.stringValue;
         path.alignment=NSTextAlignmentCenter;
-        hint.stringValue=data?@"设置格式无法识别，未作修改。":(url?@"无法读取设置，请重新选取文件。":@"");
+        hint.stringValue=(url && loadData(url))?Text(@"Unknown file format. Nothing changed.",@"设置格式无法识别，未作修改。"):(url?Text(@"Can’t read settings. Please choose the file again.",@"无法读取设置，请重新选取文件。"):@"");
         [self updateIcon];return;
     }
-    search=[[NSSearchField alloc]initWithFrame:Rect(20,73,260,28)];search.placeholderString=@"搜索 App";search.delegate=self;
-    [base addSubview:search];
-    peek=btn(base,@"查看图标栏",Rect(285,68,129,36),self,@selector(openShelf:));
-    label(base,@"菜单栏应用",23,116,220,12,YES);
-    NSButton *access=btn(base,@"辅助功能…",Rect(150,501,105,32),self,@selector(access:));
-    access.toolTip=@"可选。允许 Foldlet 使用辅助功能后，点按图标会尝试打开对应菜单。";
-    label(base,@"收起",350,116,47,12,YES).alignment=NSTextAlignmentCenter;
+    search=[[NSSearchField alloc]initWithFrame:Rect(20,73,260,28)];search.placeholderString=Text(@"Search apps",@"搜索 App");search.delegate=self;
+    search.stringValue=query?:@"";[base addSubview:search];
+    peek=btn(base,Text(@"Open Drawer",@"查看图标栏"),Rect(285,68,129,36),self,@selector(openShelf:));
+    label(base,Text(@"Menu bar apps",@"菜单栏应用"),23,116,220,12,YES);
+    NSButton *access=btn(base,Text(@"Accessibility…",@"辅助功能…"),Rect(153,501,121,32),self,@selector(access:));
+    access.toolTip=Text(@"Optional. Allow Foldlet to open app menus directly.",@"可选。允许 Foldlet 使用辅助功能后，点按图标会尝试打开对应菜单。");
+    label(base,Text(@"Hide",@"收起"),350,116,47,12,YES).alignment=NSTextAlignmentCenter;
     scroll=[[NSScrollView alloc]initWithFrame:Rect(16,142,396,321)];
     scroll.hasVerticalScroller=YES;scroll.autohidesScrollers=YES;scroll.drawsBackground=NO;
     scroll.wantsLayer=YES;scroll.layer.cornerRadius=12;scroll.layer.masksToBounds=YES;
     [base addSubview:scroll];
-    rows=[[Flipped alloc]initWithFrame:Rect(0,0,396,321)];scroll.documentView=rows;
-    [self refresh:nil];
+    rows=[[NSTableView alloc]initWithFrame:scroll.bounds];
+    rows.style=NSTableViewStylePlain;rows.headerView=nil;rows.rowHeight=47;
+    rows.intercellSpacing=NSZeroSize;rows.selectionHighlightStyle=NSTableViewSelectionHighlightStyleNone;
+    rows.backgroundColor=NSColor.clearColor;rows.focusRingType=NSFocusRingTypeNone;
+    NSTableColumn *col=[[NSTableColumn alloc]initWithIdentifier:@"app"];
+    col.width=396;col.resizingMask=NSTableColumnAutoresizingMask;
+    [rows addTableColumn:col];rows.columnAutoresizingStyle=NSTableViewLastColumnOnlyAutoresizingStyle;
+    rows.dataSource=self;rows.delegate=self;scroll.documentView=rows;
+    empty=label(base,@"",16,272,396,14,NO);empty.alignment=NSTextAlignmentCenter;
+}
+-(void)readStore{
+    MenuStore *store=url?[[MenuStore alloc]initWithData:loadData(url)]:nil;
+    flags=store.flags;ready=store!=nil;
     if(restoring && ready){
         restoring=NO;
         [selected intersectSet:[NSSet setWithArray:flags.allKeys]];
         for(NSString *key in selected.copy) if(![flags[key] boolValue]) [selected removeObject:key];
         [self saveSelected];
         if(![self setExpanded:NO]) expanded=YES;
+        else{
+            flags=[[MenuStore alloc]initWithData:loadData(url)].flags;
+            ready=flags!=nil;
+        }
     }
 }
 -(void)refresh:(id)sender{
-    MenuStore *current=[[MenuStore alloc]initWithData:loadData(url)];
-    if(!current){[self build];return;}
-    flags=current.flags;
-    names=[NSMutableDictionary dictionary]; locations=[NSMutableDictionary dictionary];
+    [self readStore];
+    if(!window || window.miniaturized)return;
+    BOOL rebuild=!base || (ready!=(rows!=nil));
+    if(rebuild)[self build];
+    if(!ready)return;
+    names=[NSMutableDictionary dictionary];locations=[NSMutableDictionary dictionary];running=[NSMutableDictionary dictionary];
     for(NSString *key in flags){
-        NSRunningApplication *running=[NSRunningApplication runningApplicationsWithBundleIdentifier:key].firstObject;
-        NSURL *path=running.bundleURL?:[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:key];
-        if(!path && !running && ![selected containsObject:key]) continue;
+        NSRunningApplication *app=runningApp(key);
+        NSURL *path=app.bundleURL?:[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:key];
+        if(!path && !app && ![selected containsObject:key])continue;
+        if(app)running[key]=app;
         if(path)locations[key]=path;
-        names[key]=running.localizedName?:path.lastPathComponent.stringByDeletingPathExtension?:key;
+        names[key]=app.localizedName?:path.lastPathComponent.stringByDeletingPathExtension?:key;
     }
-    [self drawRows];
+    ordered=[names.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a,NSString *b){
+        BOOL ar=self->running[a]!=nil,br=self->running[b]!=nil;
+        if(ar!=br)return ar?NSOrderedAscending:NSOrderedDescending;
+        return [self->names[a] localizedStandardCompare:self->names[b]];
+    }];
+    [self updateIcon];[self drawRows];
+    if(rebuild)[rows scrollPoint:savedOffset];
 }
 -(void)updateIcon{
     if(!ready)return;
     peek.enabled=selected.count>0;
-    summary.stringValue=[NSString stringWithFormat:@"已收起 %lu 个 App",(unsigned long)selected.count];
-    hint.stringValue=AXIsProcessTrusted()?@"点按图标打开菜单，右键可将它移回菜单栏。":@"开启辅助功能后，点图标可尝试直接打开原菜单。";
+    summary.stringValue=(!chinese && selected.count==1)?@"1 app hidden":[NSString stringWithFormat:Text(@"%lu apps hidden",@"已收起 %lu 个 App"),(unsigned long)selected.count];
+    hint.stringValue=AXIsProcessTrusted()?Text(@"Click for the app menu. Right-click for more options.",@"点按图标打开菜单，右键可将它移回菜单栏。"):Text(@"Enable Accessibility to open app menus directly.",@"开启辅助功能后，点图标可尝试直接打开原菜单。");
 }
 -(void)drawRows{
-    [self updateIcon];
-    for(NSView *v in rows.subviews.copy)[v removeFromSuperview];
-    CGFloat y=0;
-    NSArray *keys=[names.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a,NSString *b){
-        BOOL ar=[NSRunningApplication runningApplicationsWithBundleIdentifier:a].count>0;
-        BOOL br=[NSRunningApplication runningApplicationsWithBundleIdentifier:b].count>0;
-        if(ar!=br)return ar?NSOrderedAscending:NSOrderedDescending;
-        return [self->names[a] localizedStandardCompare:self->names[b]];
-    }];
-    for(NSString *key in keys){
-        if(search.stringValue.length && ![names[key] localizedCaseInsensitiveContainsString:search.stringValue] && ![key localizedCaseInsensitiveContainsString:search.stringValue])continue;
-        BOOL marked=[selected containsObject:key];
-        BOOL running=[NSRunningApplication runningApplicationsWithBundleIdentifier:key].count>0;
-        NSView *row=[[NSView alloc]initWithFrame:Rect(0,y,396,46)];
-        row.wantsLayer=YES;row.layer.backgroundColor=NSColor.controlBackgroundColor.CGColor;
-        if(marked){
-            NSView *stripe=[[NSView alloc]initWithFrame:Rect(0,9,3,28)];stripe.wantsLayer=YES;
-            stripe.layer.cornerRadius=1.5;stripe.layer.backgroundColor=NSColor.systemIndigoColor.CGColor;[row addSubview:stripe];
-        }
-        [rows addSubview:row];row.toolTip=key;
-        NSImage *icon=runningApp(key).icon?:(locations[key]?[NSWorkspace.sharedWorkspace iconForFile:locations[key].path]:[NSImage imageWithSystemSymbolName:@"app" accessibilityDescription:nil]);
-        picture(row,icon,Rect(12,8,30,30));
-        label(row,names[key],52,10,188,14,YES);
-        NSString *info=!running?@"未运行":(![flags[key] boolValue]?(marked?@"已收起":@"系统已隐藏"):(marked?@"已展开":@""));
-        label(row,info,243,12,81,12,NO).alignment=NSTextAlignmentRight;
-        NSSwitch *sw=[[NSSwitch alloc]initWithFrame:Rect(336,9,43,28)];sw.identifier=key;
-        sw.target=self;sw.action=@selector(change:);sw.state=marked?NSControlStateValueOn:NSControlStateValueOff;
-        sw.enabled=marked||[flags[key] boolValue];[sw setAccessibilityLabel:[@"收起 " stringByAppendingString:names[key]]];
-        [row addSubview:sw];y+=47;
+    NSString *text=search.stringValue;
+    NSMutableArray *filtered=[NSMutableArray array];
+    for(NSString *key in ordered){
+        if(!text.length || [names[key] localizedCaseInsensitiveContainsString:text] ||
+           [key localizedCaseInsensitiveContainsString:text])[filtered addObject:key];
     }
-    if(y==0)label(rows,search.stringValue.length?@"没有匹配的 App":@"暂未找到可管理的菜单栏应用",0,130,388,14,NO).alignment=NSTextAlignmentCenter;
-    rows.frame=Rect(0,0,396,MAX(321,y));
+    matches=filtered;
+    empty.hidden=matches.count>0;
+    empty.stringValue=text.length?Text(@"No matching apps",@"没有匹配的 App"):Text(@"No menu bar apps found",@"暂未找到可管理的菜单栏应用");
+    [rows reloadData];
+}
+-(NSInteger)numberOfRowsInTableView:(NSTableView*)table{return matches.count;}
+-(BOOL)tableView:(NSTableView*)table shouldSelectRow:(NSInteger)row{return NO;}
+-(NSView*)tableView:(NSTableView*)table viewForTableColumn:(NSTableColumn*)column row:(NSInteger)index{
+    AppCell *cell=[table makeViewWithIdentifier:@"app" owner:self];
+    if(!cell)cell=[[AppCell alloc]initWithFrame:Rect(0,0,396,47)];
+    NSString *key=matches[index];
+    BOOL marked=[selected containsObject:key],allowed=[flags[key] boolValue];
+    cell.toolTip=key;
+    cell.imageView.image=running[key].icon?:(locations[key]?[NSWorkspace.sharedWorkspace iconForFile:locations[key].path]:[NSImage imageWithSystemSymbolName:@"app" accessibilityDescription:nil]);
+    cell.textField.stringValue=names[key];
+    cell.detail.stringValue=!running[key]?Text(@"Not running",@"未运行"):(!allowed?(marked?Text(@"Hidden",@"已收起"):Text(@"Hidden by OS",@"系统已隐藏")):(marked?Text(@"Visible",@"已展开"):@""));
+    NSSwitch *sw=cell.toggle;sw.identifier=key;sw.target=self;sw.action=@selector(change:);
+    sw.state=marked?NSControlStateValueOn:NSControlStateValueOff;
+    sw.enabled=marked||allowed;[sw setAccessibilityLabel:[Text(@"Hide ",@"收起 ") stringByAppendingString:names[key]]];
+    [cell setNeedsDisplay:YES];return cell;
 }
 -(void)controlTextDidChange:(NSNotification*)note{[self drawRows];[rows scrollPoint:NSZeroPoint];}
 -(void)saveSelected{
@@ -388,7 +503,7 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     [D synchronize];
 }
 -(void)failed{
-    [self refresh:nil];hint.stringValue=@"未能确认更改。请在系统菜单栏设置中检查图标。";
+    [self refresh:nil];hint.stringValue=Text(@"Couldn’t verify the change. Check Menu Bar settings.",@"未能确认更改。请在系统菜单栏设置中检查图标。");
     NSBeep();
 }
 -(void)change:(NSSwitch*)sender{
@@ -409,15 +524,15 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
 -(BOOL)setExpanded:(BOOL)show{
     NSMutableDictionary *changes=[NSMutableDictionary dictionary];
     for(NSString *key in selected)if(flags[key]) changes[key]=@(show);
-    if(!applyChanges(url,changes)){[self failed];return NO;}
-    expanded=show;[self refresh:nil];return YES;
+    if(!applyChanges(url,changes))return NO;
+    expanded=show;return YES;
 }
 
 -(NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)app{
     if(!restoring && selected.count && !expanded && (!ready || ![self setExpanded:YES])){
-        NSAlert *a=[NSAlert new];a.messageText=@"尚未恢复全部图标";
-        a.informativeText=@"可以取消退出并重试，或稍后从系统设置的「菜单栏」中恢复。";
-        [a addButtonWithTitle:@"取消退出"];[a addButtonWithTitle:@"仍然退出"];
+        NSAlert *a=[NSAlert new];a.messageText=Text(@"Some icons could not be restored",@"尚未恢复全部图标");
+        a.informativeText=Text(@"Cancel to try again, or restore the icons later in System Settings → Menu Bar.",@"可以取消退出并重试，或稍后从系统设置的「菜单栏」中恢复。");
+        [a addButtonWithTitle:Text(@"Cancel",@"取消退出")];[a addButtonWithTitle:Text(@"Quit Anyway",@"仍然退出")];
         if([a runModal]==NSAlertFirstButtonReturn)return NSTerminateCancel;
     }else{
         [D setBool:selected.count>0 forKey:@"Reapply"];[D synchronize];
@@ -425,6 +540,7 @@ static OSStatus onKey(EventHandlerCallRef,EventRef,void*);
     return NSTerminateNow;
 }
 -(void)applicationWillTerminate:(NSNotification*)note{
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [self dismiss];[rotation invalidate];
     for(NSTimer *t in temporary.allValues)[t invalidate];
     if(shortcut)UnregisterEventHotKey(shortcut);
@@ -437,5 +553,5 @@ static OSStatus onKey(EventHandlerCallRef next,EventRef event,void *ptr){
 int main(int argc,const char**argv){@autoreleasepool{
     NSApplication *app=NSApplication.sharedApplication;
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    Foldlet *delegate=[Foldlet new];app.delegate=delegate;[app run];
+    Foldlet *delegate=[Foldlet new];app.delegate=delegate;[app run];return 0;
 }}
