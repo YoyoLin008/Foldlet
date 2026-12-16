@@ -1,33 +1,54 @@
 # Foldlet 2.0
 
-本地编译的菜单栏工具，已在 macOS 27.3 的 Apple Silicon Mac 上运行。应用无网络连接或屏幕录制功能，无须开启登录启动。
+Foldlet keeps your Mac’s menu bar clear by moving the apps you choose into a small drawer below it. Keep everyday icons in sight and tuck the rest behind a single arrow, even on a MacBook with a notch.
 
-## 安装
+**No account or sign-in required.** Foldlet runs locally, works offline, and sends no analytics. It does not record your screen.
 
-在 [Releases](https://github.com/YoyoLin008/Foldlet/releases/latest) 下载 `Foldlet.zip`。解压后把唯一的 `Foldlet.app` 移到「应用程序」，从那里打开。升级时先正常退出并替换旧版本，避免留下多份可被系统搜索到的 App。已安装同一版本时无需重复下载。
+[Download Foldlet 2.0 for Apple silicon](https://github.com/YoyoLin008/Foldlet/releases/download/v2.0.0/Foldlet.zip) · [Release notes](https://github.com/YoyoLin008/Foldlet/releases/tag/v2.0.0)
 
-安装包面向 Apple Silicon，使用本地签名，未经 Apple 公证。如系统拦截下载的安装包，可按下方步骤从源码构建。
+## Compatibility
 
-## 使用
+- The downloadable app requires **Apple silicon** and **macOS 27.0 or later**. It has been tested on **macOS 27.3**.
+- Foldlet 2.0 uses a Simplified Chinese interface. The steps below identify the controls by position and icon.
+- Foldlet manages third-party apps. To change system icons such as Wi-Fi or Sound, use **System Settings → Menu Bar**.
 
-- 点菜单栏的单箭头，或按 Control + Option + M，打开或收起横向小栏。图标栏显示已选且正在运行的 App，每个 App 一个图标。退出的 App 不会占位置。
-- 点右侧齿轮、右键点单箭头，或再次打开 Foldlet，可以管理 App。打开「收起」开关会隐藏该 App 在系统菜单栏的图标。系统项目请在系统设置里调整。
-- 默认情况下，点普通 App 会打开它。点菜单栏工具会让它的原图标在顶部显示 15 秒，方便点开原菜单。右键点小栏图标还可以选择打开 App、临时显示或移回菜单栏。
-- 可选的辅助功能权限可让 Foldlet 尝试通过 AXPress 调用原菜单。实际表现取决于 App 和系统授权。macOS 27.3 将此权限归入「系统与 App 保护覆盖」，可能显示访问提示。无需授予全机控制权即可使用默认功能。
-- 点击外部或按 Esc 收起小栏。关闭设置窗口后应用继续运行。正常退出 Foldlet 时恢复图标，再次启动后按上次选择收起。
+## Get started
 
-## 文件和恢复
+1. Unzip `Foldlet.zip`, move `Foldlet.app` to **Applications**, and open it. If you’re upgrading, quit the old copy first and replace it.
+2. Click the large button in the center of the setup window. Select `group.com.apple.controlcenter.plist` so Foldlet can read and update menu bar visibility. If the file picker opens elsewhere, press **Shift + Command + G** and paste the path below.
 
-首次使用时仅选择文件 `~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist`。若文件选择器没有定位到它，按 Shift + Command + G 并粘贴该路径。
+   ```text
+   ~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist
+   ```
 
-Foldlet 通过系统文件选择器记住单文件访问授权，读取控制中心设置 trackedApplications 中的 isAllowed 并用 defaults import 写回合并后的偏好。写入前检查格式和并发变化，之后回读修改的开关。此内部格式可能随系统更新变化，避免同时在系统设置和本应用中修改同一开关。强制退出、应用更新或授权失效后，如需手动恢复图标，可在「系统设置 → 菜单栏 → 菜单栏控制」重新允许对应 App 显示。要卸载，正常退出后将 Foldlet 移到废纸篓。
+3. Turn on the switch next to each app you want to tuck away. Leave the switch off to keep an icon in the menu bar.
+4. Close the settings window. Click the **arrow** in the menu bar or press **Control + Option + M** to open the drawer. The arrow turns downward when the drawer is open.
 
-## 构建
+The drawer shows one icon per running app you’ve selected. If an app has several menu bar icons, Foldlet hides them together.
 
-在已安装 Xcode Command Line Tools 的 Mac 上，从仓库根目录运行以下命令。
+## Using the drawer
+
+| Action | What happens |
+| --- | --- |
+| Click an app icon | Opens the app. For a menu bar utility, its original icon appears in the menu bar for 15 seconds so you can use its menu. |
+| Right-click an icon | Choose to open the app, reveal its icon temporarily, or move it back to the menu bar. |
+| Click the gear or right-click the arrow | Opens settings so you can change which apps appear in the drawer. |
+| Press **Esc** or click outside | Closes the drawer. |
+
+**Accessibility access is optional.** With permission, Foldlet can try to open an app’s original menu directly. Support varies by app. You can use the drawer without granting this permission.
+
+## Restore your icons
+
+Quit Foldlet using the button in the upper-right corner of its settings window. Foldlet restores your icons and remembers your choices for the next launch. It doesn’t add itself to your login items. To uninstall, quit first, then move `Foldlet.app` to the Trash.
+
+Foldlet updates an internal Control Center preferences file whose format may change with macOS updates. Avoid changing the same icon in Foldlet and System Settings at the same time. If an icon stays hidden after a forced quit or system update, re-enable the app under **System Settings → Menu Bar → Menu Bar Controls**.
+
+## Build from source
+
+The downloadable app is signed locally and has not been notarized by Apple. If macOS blocks the download, you can build it locally with Xcode Command Line Tools. Run this command from the repository root.
 
 ```sh
 ./build.sh
 ```
 
-脚本先运行设置读写和图标栏布局测试，再使用 Objective-C、AppKit 和 Carbon 编译应用。所有中间文件和测试副本都在临时目录中，完成后自动清理。仓库中仅生成 `Foldlet.zip`，不会替换当前安装。新构建可能需要重新选择设置文件。
+The script runs the preferences and drawer layout tests, builds the app in a temporary directory, and creates `Foldlet.zip` in the repository root. It leaves your installed copy untouched.
